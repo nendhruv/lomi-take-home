@@ -1,0 +1,151 @@
+import express, { type Express, type Request } from "express";
+import multer from "multer";
+import { z } from "zod";
+import { DOCUMENT_TYPES, isDocumentType, normalizeValue, reviewRequestSchema, type FieldType } from "@lomi/core";
+import { addDocumentVersion, createDocument, type PrismaClient } from "@lomi/db";
+import type { Enqueue } from "./enqueue.js";
+import { badRequest, conflict, errorHandler, notFound } from "./errors.js";
+import { getDocumentDetail, listDocuments, progressFor, emptyProgress } from "./views.js";
+
+export interface AppDeps {
+  prisma: PrismaClient;
+  enqueue: Enqueue;
+  maxUploadBytes?: number;
+}
+
+const createDocumentBody = z.object({
+  type: z.string().refine(isDocumentType, { message: `type must be one of: ${DOCUMENT_TYPES.join(", ")}` }),
+  title: z.string().trim().max(300).optional(),
+});
+
+export function createApp({ prisma, enqueue, maxUploadBytes = 10 * 1024 * 1024 }: AppDeps): Express {
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "100kb" }));
+
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: maxUploadBytes, files: 1 } });
+
+  function requirePdf(req: Request): Express.Multer.File {
+    const file = req.file;
+    if (!file) throw badRequest('Missing PDF file (multipart field "file").', "missing_file");
+    if (file.buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
+      throw badRequest("Uploaded file is not a PDF.", "not_pdf");
+    }
+    return file;
+  }
+
+  app.get("/health", async (_req, res) => {
+    await prisma.$queryRaw`SELECT 1`;
+    res.json({ ok: true });
+  });
+
+  app.get("/documents", async (_req, res) => {
+    res.json({ documents: await listDocuments(prisma) });
+  });
+
+  /**
+   * Upload responds as soon as the row is committed. Extraction is enqueued after commit and
+   * never awaited; if the enqueue is lost, the worker's sweeper picks the queued row up.
+   */
+  app.post("/documents", upload.single("file"), async (req, res) => {
+    const body = createDocumentBody.parse(req.body);
+    const file = requirePdf(req);
+    const { document, version } = await createDocument(prisma, {
+      type: body.type,
+      title: body.title || file.originalname.replace(/\.pdf$/i, ""),
+      fileName: file.originalname,
+      pdf: file.buffer,
+    });
+    await enqueue(version.id);
+    res.status(202).location(`/documents/${document.id}`).json(await getDocumentDetail(prisma, document.id));
+  });
+
+  app.post("/documents/:id/versions", upload.single("file"), async (req, res) => {
+    const id = req.params.id as string;
+    const file = requirePdf(req);
+    if (!(await prisma.document.findUnique({ where: { id }, select: { id: true } }))) throw notFound("Document");
+    const { version, supersededCount } = await addDocumentVersion(prisma, id, { fileName: file.originalname, pdf: file.buffer });
+    await enqueue(version.id);
+    res
+      .status(202)
+      .location(`/documents/${id}`)
+      .json({ ...(await getDocumentDetail(prisma, id)), supersededVersions: supersededCount });
+  });
+
+  app.get("/documents/:id", async (req, res) => {
+    const detail = await getDocumentDetail(prisma, req.params.id as string);
+    if (!detail) throw notFound("Document");
+    res.json(detail);
+  });
+
+  app.get("/documents/:id/versions/:n", async (req, res) => {
+    const n = Number(req.params.n);
+    if (!Number.isInteger(n) || n < 1) throw badRequest("Version must be a positive integer.");
+    const detail = await getDocumentDetail(prisma, req.params.id as string, n);
+    if (!detail) throw notFound("Document version");
+    res.json(detail);
+  });
+
+  app.get("/documents/:id/progress", async (req, res) => {
+    const doc = await prisma.document.findUnique({
+      where: { id: req.params.id as string },
+      select: { currentVersionId: true, currentVersion: { select: { status: true, versionNumber: true } } },
+    });
+    if (!doc) throw notFound("Document");
+    const progress = doc.currentVersionId ? (await progressFor(prisma, [doc.currentVersionId])).get(doc.currentVersionId) : undefined;
+    res.json({
+      versionNumber: doc.currentVersion?.versionNumber ?? null,
+      status: doc.currentVersion?.status ?? null,
+      ...(progress ?? emptyProgress()),
+    });
+  });
+
+  /** Manual retry of a failed current version. Resets its attempt budget. */
+  app.post("/documents/:id/retry", async (req, res) => {
+    const id = req.params.id as string;
+    const doc = await prisma.document.findUnique({ where: { id }, select: { currentVersionId: true } });
+    if (!doc?.currentVersionId) throw notFound("Document");
+    const updated = await prisma.documentVersion.updateMany({
+      where: { id: doc.currentVersionId, status: "failed" },
+      data: { status: "queued", attempts: 0, lastError: null, leaseExpiresAt: null },
+    });
+    if (updated.count === 0) throw conflict("Only a failed version can be retried.", "not_failed");
+    await enqueue(doc.currentVersionId);
+    res.status(202).json(await getDocumentDetail(prisma, id));
+  });
+
+  /**
+   * Review = approve or correct. Corrections live beside the extracted value (a Review row);
+   * the extracted value itself is never modified. Only values of the current, extracted version
+   * can be reviewed — older versions are history, which is also what makes carry-over race-free.
+   */
+  app.post("/values/:id/review", async (req, res) => {
+    const body = reviewRequestSchema.parse(req.body);
+    const value = await prisma.extractedValue.findUnique({
+      where: { id: req.params.id as string },
+      include: { version: { select: { id: true, status: true, documentId: true, currentOf: { select: { id: true } } } } },
+    });
+    if (!value) throw notFound("Value");
+    if (!value.version.currentOf) throw conflict("This value belongs to an older version; review the current version instead.", "not_current_version");
+    if (value.version.status !== "extracted") throw conflict("This version is not extracted.", "not_extracted");
+
+    let correctedValue: string | null = null;
+    if (body.action === "correct") {
+      const normalized = normalizeValue(value.fieldType as FieldType, body.value);
+      if (!normalized.ok) throw badRequest(`Invalid ${value.fieldType}: ${normalized.reason}`, "invalid_value");
+      correctedValue = normalized.value;
+    }
+
+    await prisma.$transaction([
+      prisma.review.create({ data: { valueId: value.id, action: body.action, correctedValue, note: body.note || null } }),
+      prisma.extractedValue.update({
+        where: { id: value.id },
+        data: { reviewStatus: body.action === "approve" ? "approved" : "corrected" },
+      }),
+    ]);
+    res.json(await getDocumentDetail(prisma, value.version.documentId));
+  });
+
+  app.use(errorHandler);
+  return app;
+}

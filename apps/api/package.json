@@ -1,0 +1,36 @@
+{
+  "name": "@lomi/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@lomi/core": "workspace:*",
+    "@lomi/db": "workspace:*",
+    "bullmq": "^6.7.10",
+    "dotenv": "^17.0.0",
+    "express": "^5.2.0",
+    "ioredis": "^5.10.0",
+    "multer": "^2.0.0",
+    "zod": "^4.3.0"
+  },
+  "devDependencies": {
+    "@lomi/config": "workspace:*",
+    "@types/express": "^5.0.0",
+    "@types/multer": "^2.0.0",
+    "@types/node": "^22.0.0",
+    "@types/supertest": "^6.0.0",
+    "eslint": "^9.39.0",
+    "supertest": "^7.1.0",
+    "tsx": "^4.23.0",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

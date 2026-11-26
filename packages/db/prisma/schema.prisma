@@ -1,0 +1,143 @@
+// Postgres is the system of record for documents, versions, values, reviews and job outcomes.
+// Redis (BullMQ) only coordinates work; everything here must be reconstructable without it.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Extraction lifecycle of one version. `superseded` = a newer version arrived before this one finished.
+enum VersionStatus {
+  queued
+  extracting
+  extracted
+  failed
+  superseded
+}
+
+enum ReviewStatus {
+  pending
+  approved
+  corrected
+  carried_over
+}
+
+enum ReviewAction {
+  approve
+  correct
+}
+
+enum RunOutcome {
+  running
+  succeeded
+  failed
+}
+
+model Document {
+  id               String            @id @default(cuid())
+  type             String
+  title            String
+  currentVersionId String?           @unique
+  currentVersion   DocumentVersion?  @relation("CurrentVersion", fields: [currentVersionId], references: [id])
+  versions         DocumentVersion[] @relation("DocumentVersions")
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+}
+
+model DocumentVersion {
+  id             String           @id @default(cuid())
+  documentId     String
+  document       Document         @relation("DocumentVersions", fields: [documentId], references: [id])
+  currentOf      Document?        @relation("CurrentVersion")
+  versionNumber  Int
+  fileName       String
+  /// Original PDF bytes. Stored in Postgres so api and worker share no filesystem.
+  pdf            Bytes
+  /// Parsed text of THIS version. Evidence validation and highlighting always use it, even after N+1 exists.
+  parsedText     String?
+  status         VersionStatus    @default(queued)
+  /// Number of claimed attempts. Lives here (not in Redis) so it survives a FLUSHALL.
+  attempts       Int              @default(0)
+  /// Worker lease; an `extracting` row whose lease expired is considered abandoned and is recovered.
+  leaseExpiresAt DateTime?
+  lastError      String?
+  extractedAt    DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  runs           ExtractionRun[]
+  values         ExtractedValue[]
+
+  @@unique([documentId, versionNumber])
+  @@index([status, updatedAt])
+}
+
+/// One row per extraction attempt: prompt + raw LLM response kept for debugging.
+model ExtractionRun {
+  id          String           @id @default(cuid())
+  versionId   String
+  version     DocumentVersion  @relation(fields: [versionId], references: [id])
+  attempt     Int
+  model       String
+  prompt      String
+  rawResponse Json?
+  usage       Json?
+  outcome     RunOutcome       @default(running)
+  error       String?
+  startedAt   DateTime         @default(now())
+  finishedAt  DateTime?
+  values      ExtractedValue[]
+
+  @@unique([versionId, attempt])
+}
+
+/// What the LLM extracted for one field of one version. Immutable once written;
+/// human corrections live in Review, beside the value, never overwriting it.
+model ExtractedValue {
+  id              String           @id @default(cuid())
+  versionId       String
+  version         DocumentVersion  @relation(fields: [versionId], references: [id])
+  runId           String
+  run             ExtractionRun    @relation(fields: [runId], references: [id])
+  field           String
+  fieldType       String
+  /// Normalized value (e.g. "5230.29", "2025-10-14"). null = gap.
+  value           String?
+  /// Exact passage from parsedText the value came from; validated to exist in this version's text.
+  evidence        String?
+  evidenceStart   Int?
+  evidenceEnd     Int?
+  gapReason       String?
+  /// Same field in the version this one was compared against for carry-over.
+  previousValueId String?
+  previousValue   ExtractedValue?  @relation("PreviousValue", fields: [previousValueId], references: [id])
+  nextValues      ExtractedValue[] @relation("PreviousValue")
+  reviewStatus    ReviewStatus     @default(pending)
+  reviews         Review[]
+  createdAt       DateTime         @default(now())
+
+  /// Idempotency: a version has at most one value per field, however many times extraction runs.
+  @@unique([versionId, field])
+}
+
+/// Append-only review history. The latest review of a value is its current review.
+model Review {
+  id                  String         @id @default(cuid())
+  valueId             String
+  value               ExtractedValue @relation(fields: [valueId], references: [id])
+  action              ReviewAction
+  correctedValue      String?
+  note                String?
+  /// Set when this review was carried over from the previous version's review.
+  carriedFromReviewId String?
+  carriedFrom         Review?        @relation("CarriedFrom", fields: [carriedFromReviewId], references: [id])
+  carriedTo           Review[]       @relation("CarriedFrom")
+  createdAt           DateTime       @default(now())
+
+  @@index([valueId, createdAt])
+}
