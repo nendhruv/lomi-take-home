@@ -5,3 +5,5 @@ export * from "./extraction.js";
 export * from "./carryover.js";
 export * from "./contracts.js";
 export * from "./queue.js";
+export * from "./similarity.js";
+export * from "./classification.js";

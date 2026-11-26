@@ -1,7 +1,18 @@
 import express, { type Express, type Request } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { DOCUMENT_TYPES, isDocumentType, normalizeValue, reviewRequestSchema, type FieldType } from "@lomi/core";
+import {
+  DOCUMENT_TYPES,
+  isDocumentType,
+  normalizeValue,
+  reviewRequestSchema,
+  setTypeRequestSchema,
+  textSimilarity,
+  VERSION_MATCH_THRESHOLD,
+  type DocumentMatch,
+  type FieldType,
+} from "@lomi/core";
+import { parsePdfText } from "@lomi/core/pdf";
 import { addDocumentVersion, createDocument, type PrismaClient } from "@lomi/db";
 import type { Enqueue } from "./enqueue.js";
 import { badRequest, conflict, errorHandler, notFound } from "./errors.js";
@@ -13,8 +24,13 @@ export interface AppDeps {
   maxUploadBytes?: number;
 }
 
+/** type is optional: when omitted, the worker detects it with the LLM before extracting. */
 const createDocumentBody = z.object({
-  type: z.string().refine(isDocumentType, { message: `type must be one of: ${DOCUMENT_TYPES.join(", ")}` }),
+  type: z
+    .string()
+    .optional()
+    .transform((t) => t?.trim() || undefined)
+    .refine((t) => t === undefined || isDocumentType(t), { message: `type must be one of: ${DOCUMENT_TYPES.join(", ")}` }),
   title: z.string().trim().max(300).optional(),
 });
 
@@ -60,6 +76,44 @@ export function createApp({ prisma, enqueue, maxUploadBytes = 10 * 1024 * 1024 }
     res.status(202).location(`/documents/${document.id}`).json(await getDocumentDetail(prisma, document.id));
   });
 
+  /**
+   * Pre-upload check: does this PDF look like a new version of an existing document?
+   * Parses text only (milliseconds, no LLM) and compares it with each same-type document's
+   * current version. Read-only; the client asks the user before calling /versions.
+   */
+  app.post("/documents/match", upload.single("file"), async (req, res) => {
+    const { type } = createDocumentBody.pick({ type: true }).parse(req.body);
+    const file = requirePdf(req);
+    let text: string;
+    try {
+      text = await parsePdfText(file.buffer);
+    } catch {
+      res.json({ matches: [] }); // unparseable: no suggestion; the upload itself will fail visibly
+      return;
+    }
+    const candidates = await prisma.document.findMany({
+      // No type given: compare against every document (the upload's type will be detected later).
+      where: { ...(type ? { type } : {}), currentVersion: { parsedText: { not: null } } },
+      select: { id: true, title: true, type: true, currentVersion: { select: { versionNumber: true, parsedText: true } } },
+    });
+    const matches: DocumentMatch[] = candidates
+      .map((d) => {
+        const similarity = textSimilarity(text, d.currentVersion!.parsedText!);
+        return {
+          id: d.id,
+          title: d.title,
+          type: d.type,
+          versionNumber: d.currentVersion!.versionNumber,
+          similarity: Math.round(similarity * 100) / 100,
+          identical: d.currentVersion!.parsedText === text,
+        };
+      })
+      .filter((m) => m.similarity >= VERSION_MATCH_THRESHOLD)
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, 3);
+    res.json({ matches });
+  });
+
   app.post("/documents/:id/versions", upload.single("file"), async (req, res) => {
     const id = req.params.id as string;
     const file = requirePdf(req);
@@ -98,6 +152,42 @@ export function createApp({ prisma, enqueue, maxUploadBytes = 10 * 1024 * 1024 }
       status: doc.currentVersion?.status ?? null,
       ...(progress ?? emptyProgress()),
     });
+  });
+
+  /**
+   * Set or change a document's type (always recorded as chosen by a person).
+   *  - Type not known yet (detection couldn't decide): set it and, if the current version failed for
+   *    that reason, retry it — extraction now runs with the chosen type.
+   *  - Type already set (e.g. the LLM guessed wrong): re-extract the same PDF as a NEW version with the
+   *    new type. The wrongly-typed version and its reviews stay in history; nothing is deleted.
+   */
+  app.post("/documents/:id/type", async (req, res) => {
+    const id = req.params.id as string;
+    const { type } = setTypeRequestSchema.parse(req.body);
+    const doc = await prisma.document.findUnique({
+      where: { id },
+      select: { type: true, currentVersionId: true, currentVersion: { select: { fileName: true, pdf: true } } },
+    });
+    if (!doc?.currentVersionId || !doc.currentVersion) throw notFound("Document");
+    if (doc.type === type) throw conflict(`Document is already of type ${type}.`, "type_unchanged");
+
+    if (doc.type === null) {
+      const set = await prisma.document.updateMany({ where: { id, type: null }, data: { type, typeSource: "user" } });
+      if (set.count === 0) throw conflict("The type was just set by someone else; reload.", "type_changed");
+      const retried = await prisma.documentVersion.updateMany({
+        where: { id: doc.currentVersionId, status: "failed" },
+        data: { status: "queued", attempts: 0, lastError: null, leaseExpiresAt: null },
+      });
+      if (retried.count > 0) await enqueue(doc.currentVersionId);
+    } else {
+      const { version } = await addDocumentVersion(prisma, id, {
+        fileName: doc.currentVersion.fileName,
+        pdf: doc.currentVersion.pdf,
+        setType: type,
+      });
+      await enqueue(version.id);
+    }
+    res.status(202).json(await getDocumentDetail(prisma, id));
   });
 
   /** Manual retry of a failed current version. Resets its attempt budget. */

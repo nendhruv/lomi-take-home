@@ -1,12 +1,14 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState, type ChangeEvent } from "react";
+import { useMemo, useState } from "react";
 import type { DocumentDetail, ValueView } from "@lomi/core";
 import { api } from "@/lib/api";
 import { isBusy } from "@/lib/format";
 import { usePolling } from "@/lib/usePolling";
 import { DocumentText } from "./DocumentText";
+import { TypeLabel, TypePicker } from "./DocumentType";
+import { NewVersionButton } from "./NewVersionButton";
 import { ProgressBar } from "./ProgressBar";
 import { StatusBadge } from "./StatusBadge";
 import { ValueCard } from "./ValueCard";
@@ -28,8 +30,6 @@ export function DocumentView({ id, versionNumber }: { id: string; versionNumber?
     (d) => isBusy(d.status) || isBusy(d.version?.status),
   );
   const [selected, setSelected] = useState<string | null>(null);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
 
   const values = useMemo(
     () => [...(doc?.values ?? [])].sort((a, b) => attentionRank(a) - attentionRank(b)),
@@ -46,25 +46,6 @@ export function DocumentView({ id, versionNumber }: { id: string; versionNumber?
   const gaps = values.filter((v) => v.value === null).length;
   const carried = values.filter((v) => v.reviewStatus === "carried_over").length;
 
-  async function uploadVersion(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    setUploading(true);
-    setUploadError(null);
-    try {
-      const form = new FormData();
-      form.append("file", file);
-      await api.addVersion(id, form);
-      if (versionNumber) router.push(`/documents/${id}`);
-      await refresh();
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setUploading(false);
-    }
-  }
-
   return (
     <div className="page">
       <div className="crumbs">
@@ -74,7 +55,10 @@ export function DocumentView({ id, versionNumber }: { id: string; versionNumber?
         <div>
           <h1>{doc.title}</h1>
           <div className="meta">
-            <span className="muted">{doc.type.replace("_", " ")}</span>
+            <TypeLabel doc={doc} />
+            {doc.type && doc.isCurrentVersion && !isBusy(doc.status) && (
+              <TypePicker doc={doc} onChanged={setData} label="Re-extract as {type}" />
+            )}
             <span>
               Version{" "}
               <select
@@ -95,12 +79,14 @@ export function DocumentView({ id, versionNumber }: { id: string; versionNumber?
             <StatusBadge status={shownStatus} />
           </div>
         </div>
-        <label className={`button secondary ${uploading ? "disabled" : ""}`}>
-          {uploading ? "Uploading…" : "Upload new version"}
-          <input type="file" accept="application/pdf,.pdf" hidden onChange={uploadVersion} disabled={uploading} />
-        </label>
+        <NewVersionButton
+          documentId={id}
+          onUploaded={() => {
+            if (versionNumber) router.push(`/documents/${id}`);
+            void refresh();
+          }}
+        />
       </div>
-      {uploadError && <p className="error">{uploadError}</p>}
 
       {!doc.isCurrentVersion && doc.version && (
         <div className="banner info">
@@ -115,7 +101,16 @@ export function DocumentView({ id, versionNumber }: { id: string; versionNumber?
           {doc.version?.lastError && <div className="muted small">Previous attempt: {doc.version.lastError}</div>}
         </div>
       )}
-      {shownStatus === "failed" && (
+      {doc.needsType && doc.isCurrentVersion && (
+        <div className="banner needs-type">
+          <div>
+            <strong>Which kind of document is this?</strong> No type was chosen at upload and the LLM couldn&apos;t tell
+            {doc.version?.lastError ? ` (${doc.version.lastError.replace(/^Couldn't determine the document type: /, "")})` : ""}.
+          </div>
+          <TypePicker doc={doc} onChanged={setData} label="Extract as {type}" />
+        </div>
+      )}
+      {shownStatus === "failed" && !doc.needsType && (
         <div className="banner error-banner">
           <strong>Extraction failed.</strong> {doc.version?.lastError}
           {doc.isCurrentVersion && (

@@ -3,6 +3,8 @@ import type { PrismaClient } from "./generated/prisma/client.js";
 export interface NewVersionInput {
   fileName: string;
   pdf: Uint8Array;
+  /** Set the document's type in the same transaction (a reviewer correcting a wrong type). */
+  setType?: string;
 }
 
 /**
@@ -33,16 +35,22 @@ export async function addDocumentVersion(prisma: PrismaClient, documentId: strin
         pdf: new Uint8Array(input.pdf),
       },
     });
-    await tx.document.update({ where: { id: documentId }, data: { currentVersionId: version.id } });
+    await tx.document.update({
+      where: { id: documentId },
+      data: { currentVersionId: version.id, ...(input.setType ? { type: input.setType, typeSource: "user" as const } : {}) },
+    });
     return { version, supersededCount: superseded.count };
   });
 }
 
 export async function createDocument(
   prisma: PrismaClient,
-  input: NewVersionInput & { id?: string; type: string; title: string },
+  /** type omitted → unknown; the worker detects it before extracting. */
+  input: NewVersionInput & { id?: string; type?: string | null; title: string },
 ) {
-  const doc = await prisma.document.create({ data: { id: input.id, type: input.type, title: input.title } });
+  const doc = await prisma.document.create({
+    data: { id: input.id, type: input.type ?? null, typeSource: input.type ? "user" : null, title: input.title },
+  });
   const { version } = await addDocumentVersion(prisma, doc.id, input);
   return { document: doc, version };
 }

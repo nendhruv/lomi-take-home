@@ -1,3 +1,4 @@
+/** PDF → text. Separate subpath (@lomi/core/pdf) so browser bundles never load the PDF parser. */
 import { extractText } from "unpdf";
 
 export class PdfParseError extends Error {}

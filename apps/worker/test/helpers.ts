@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { DocumentType, LlmExtractionOutput } from "@lomi/core";
-import { renderPrompt, type Extractor, type ExtractorResult } from "../src/llm.js";
+import type { Classification, DocumentType, LlmExtractionOutput } from "@lomi/core";
+import { renderClassificationPrompt, renderPrompt, type ClassifierResult, type Extractor, type ExtractorResult } from "../src/llm.js";
 export { resetDb, testPrisma } from "@lomi/db/testing";
 
 export const fixturesDir = path.resolve(import.meta.dirname, "../../../fixtures/documents");
@@ -29,10 +29,21 @@ export function invoiceAnswer(text: string): LlmExtractionOutput {
 
 type Behaviour = (type: DocumentType, text: string, call: number) => Promise<LlmExtractionOutput> | LlmExtractionOutput;
 
+type ClassifyBehaviour = (text: string) => Promise<Classification> | Classification;
+
 export class FakeExtractor implements Extractor {
   readonly model = "fake-model";
   calls = 0;
-  constructor(private behaviour: Behaviour = (_t, text) => invoiceAnswer(text)) {}
+  classifyCalls = 0;
+  constructor(
+    private behaviour: Behaviour = (_t, text) => invoiceAnswer(text),
+    private classifyBehaviour: ClassifyBehaviour = () => ({ type: "invoice", confidence: "high", reason: "An invoice." }),
+  ) {}
+  async classify(text: string): Promise<ClassifierResult> {
+    this.classifyCalls++;
+    const output = await this.classifyBehaviour(text);
+    return { model: this.model, prompt: renderClassificationPrompt(text), raw: { fake: true, output }, usage: {}, output };
+  }
   promptFor(type: DocumentType, text: string) {
     return renderPrompt(type, text);
   }

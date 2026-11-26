@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  confidentType,
   decideCarryOver,
   isDocumentType,
   MAX_EXTRACTION_ATTEMPTS,
@@ -12,11 +13,14 @@ import type { Prisma, PrismaClient } from "@lomi/db";
 import {
   LlmResponseError,
   PermanentExtractionError,
+  renderClassificationPrompt,
   TransientExtractionError,
+  TypeUndeterminedError,
+  type ClassifierResult,
   type Extractor,
   type ExtractorResult,
 } from "./llm.js";
-import { parsePdfText, PdfParseError } from "./pdf.js";
+import { parsePdfText, PdfParseError } from "@lomi/core/pdf";
 
 export interface ProcessDeps {
   prisma: PrismaClient;
@@ -92,9 +96,6 @@ export async function processVersion(deps: ProcessDeps, versionId: string): Prom
 
   let runId: string | null = null;
   try {
-    const docType = version.document.type;
-    if (!isDocumentType(docType)) throw new PermanentExtractionError(`Unknown document type "${docType}".`);
-
     // 2. Parse once per version and keep the text: validation and the review UI for this
     //    version always use exactly this text, even after newer versions exist.
     let text = version.parsedText;
@@ -103,9 +104,18 @@ export async function processVersion(deps: ProcessDeps, versionId: string): Prom
       await prisma.documentVersion.update({ where: { id: versionId }, data: { parsedText: text } });
     }
 
-    // 3. Call the LLM, logging prompt + raw response per attempt.
+    // 3. Type: the uploader's choice is used as-is; only when none was given does the LLM detect it.
+    let docType: string | null = version.document.type;
+    if (docType === null) {
+      runId = null;
+      docType = await detectType(prisma, extractor, { versionId, documentId: version.document.id, attempt, text }, (id) => (runId = id));
+      runId = null;
+    }
+    if (!isDocumentType(docType)) throw new PermanentExtractionError(`Unknown document type "${docType}".`);
+
+    // 4. Extract, logging prompt + raw response per attempt.
     const run = await prisma.extractionRun.create({
-      data: { versionId, attempt, model: extractor.model, prompt: extractor.promptFor(docType, text) },
+      data: { versionId, attempt, kind: "extract", model: extractor.model, prompt: extractor.promptFor(docType, text) },
     });
     runId = run.id;
     let result: ExtractorResult;
@@ -119,10 +129,10 @@ export async function processVersion(deps: ProcessDeps, versionId: string): Prom
       throw err;
     }
 
-    // 4. Hallucination defense: evidence must appear in THIS version's text, else → gap.
+    // 5. Hallucination defense: evidence must appear in THIS version's text, else → gap.
     const drafts = validateExtraction(docType, text, result.output);
 
-    // 5. Commit.
+    // 6. Commit.
     const outcome = await commitValues(prisma, { versionId, documentId: version.document.id, versionNumber: version.versionNumber, attempt, runId: run.id, text, drafts, result });
     log(`version ${versionId}: ${outcome} (attempt ${attempt})`);
     return outcome;
@@ -133,6 +143,45 @@ export async function processVersion(deps: ProcessDeps, versionId: string): Prom
   }
 }
 
+/**
+ * Detects the type of a document uploaded without one. Confident → stored (as "llm") unless a person
+ * set a type meanwhile, whose choice wins. Not confident → permanent failure that the UI presents as
+ * "which kind of document is this?"; choosing a type retries.
+ */
+async function detectType(
+  prisma: PrismaClient,
+  extractor: Extractor,
+  ctx: { versionId: string; documentId: string; attempt: number; text: string },
+  trackRun: (runId: string) => void,
+): Promise<string> {
+  const run = await prisma.extractionRun.create({
+    data: { versionId: ctx.versionId, attempt: ctx.attempt, kind: "classify", model: extractor.model, prompt: renderClassificationPrompt(ctx.text) },
+  });
+  trackRun(run.id);
+  let result: ClassifierResult;
+  try {
+    result = await extractor.classify(ctx.text);
+  } catch (err) {
+    if (err instanceof LlmResponseError) {
+      await prisma.extractionRun.update({ where: { id: run.id }, data: { rawResponse: toJson(err.raw) } });
+      throw err.transient ? new TransientExtractionError(err.message) : new PermanentExtractionError(err.message);
+    }
+    throw err;
+  }
+  await prisma.extractionRun.update({
+    where: { id: run.id },
+    data: { outcome: "succeeded", model: result.model, rawResponse: toJson(result.raw), usage: toJson(result.usage), finishedAt: new Date() },
+  });
+
+  const detected = confidentType(result.output);
+  if (detected) {
+    await prisma.document.updateMany({ where: { id: ctx.documentId, type: null }, data: { type: detected, typeSource: "llm" } });
+  }
+  const doc = await prisma.document.findUniqueOrThrow({ where: { id: ctx.documentId }, select: { type: true } });
+  if (doc.type) return doc.type;
+  throw new TypeUndeterminedError(`Couldn't determine the document type: ${result.output.reason}`);
+}
+
 async function handleFailure(
   prisma: PrismaClient,
   ctx: { versionId: string; attempt: number; runId: string | null; maxAttempts: number; err: unknown; log: (m: string) => void },
@@ -140,9 +189,11 @@ async function handleFailure(
   const { versionId, attempt, runId, maxAttempts, err, log } = ctx;
   const message = err instanceof Error ? err.message : String(err);
   const permanent = err instanceof PermanentExtractionError || err instanceof PdfParseError;
+  // A finished classification that couldn't decide is not a failed run: keep its outcome.
+  const keepRun = err instanceof TypeUndeterminedError;
   const transient = !permanent;
 
-  if (runId) {
+  if (runId && !keepRun) {
     await prisma.extractionRun.update({ where: { id: runId }, data: { outcome: "failed", error: message, finishedAt: new Date() } });
   }
 

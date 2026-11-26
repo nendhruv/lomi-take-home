@@ -120,3 +120,15 @@ mark.ev.status-corrected { background: #e3d9ff; }
 mark.ev.status-carried_over { background: #c9f0f7; }
 mark.ev.active { outline: 2px solid var(--accent); animation: flash 1s ease-out 1; }
 @keyframes flash { from { background: #ffd24d; } }
+
+.button.small { padding: 3px 10px; font-size: 12px; background: #fff; color: var(--accent); }
+.row-actions { text-align: right; white-space: nowrap; }
+.upload-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.match-prompt { background: var(--pending-bg); border: 1px solid #f5d08a; border-radius: 8px; padding: 10px 14px; max-width: 640px; display: flex; flex-direction: column; gap: 8px; }
+.match { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.match-actions { display: flex; gap: 8px; align-items: center; }
+
+.ai-tag { margin-left: 6px; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #eef2ff; color: var(--accent); }
+.badge.type-needed { background: var(--pending-bg); color: var(--pending); }
+.type-picker { display: inline-flex; gap: 6px; align-items: center; }
+.banner.needs-type { background: var(--pending-bg); border: 1px solid #f5d08a; justify-content: space-between; }

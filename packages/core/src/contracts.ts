@@ -1,6 +1,6 @@
 /** API contract shared by api (producer) and web (consumer). */
 import { z } from "zod";
-import type { FieldType } from "./fields.js";
+import { DOCUMENT_TYPES, type FieldType } from "./fields.js";
 
 export const VERSION_STATUSES = ["queued", "extracting", "extracted", "failed", "superseded"] as const;
 export type VersionStatus = (typeof VERSION_STATUSES)[number];
@@ -17,6 +17,10 @@ export const reviewRequestSchema = z.discriminatedUnion("action", [
   }),
 ]);
 export type ReviewRequest = z.infer<typeof reviewRequestSchema>;
+
+export const setTypeRequestSchema = z.object({
+  type: z.string().refine((t) => (DOCUMENT_TYPES as string[]).includes(t), { message: "unknown document type" }),
+});
 
 export interface ReviewView {
   id: string;
@@ -77,7 +81,11 @@ export interface VersionSummary {
 
 export interface DocumentSummary {
   id: string;
-  type: string;
+  /** null until known (uploader chose none and detection hasn't finished or couldn't decide). */
+  type: string | null;
+  typeSource: "user" | "llm" | null;
+  /** Detection couldn't decide: the reviewer must pick a type before extraction can run. */
+  needsType: boolean;
   title: string;
   status: VersionStatus | null;
   currentVersion: VersionSummary | null;
@@ -92,4 +100,14 @@ export interface DocumentDetail extends DocumentSummary {
   versions: VersionSummary[];
   parsedText: string | null;
   values: ValueView[];
+}
+
+export interface DocumentMatch {
+  id: string;
+  title: string;
+  type: string | null;
+  versionNumber: number;
+  /** 0..1 share of lines in common with the document's current version. */
+  similarity: number;
+  identical: boolean;
 }

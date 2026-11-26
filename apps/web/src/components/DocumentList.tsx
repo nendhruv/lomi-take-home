@@ -4,7 +4,9 @@ import { api } from "@/lib/api";
 import { isBusy } from "@/lib/format";
 import { usePolling } from "@/lib/usePolling";
 import { ProgressBar } from "./ProgressBar";
+import { TypeLabel } from "./DocumentType";
 import { StatusBadge } from "./StatusBadge";
+import { NewVersionButton } from "./NewVersionButton";
 import { UploadForm } from "./UploadForm";
 
 export function DocumentList() {
@@ -38,10 +40,10 @@ export function DocumentList() {
           <thead>
             <tr>
               <th>Document</th>
-              <th>Type</th>
               <th>Version</th>
               <th>Status</th>
               <th>Review progress</th>
+              <th />
             </tr>
           </thead>
           <tbody>
@@ -49,12 +51,14 @@ export function DocumentList() {
               <tr key={d.id} className={d.progress.pending > 0 ? "attention" : undefined}>
                 <td>
                   <Link href={`/documents/${d.id}`}>{d.title}</Link>
+                  <div>
+                    <TypeLabel doc={d} />
+                  </div>
                 </td>
-                <td className="muted">{d.type.replace("_", " ")}</td>
                 <td>v{d.currentVersion?.versionNumber ?? "—"}</td>
                 <td>
                   <StatusBadge status={d.status} />
-                  {d.status === "failed" && (
+                  {d.status === "failed" && !d.needsType && (
                     <button className="link" onClick={() => void retry(d.id)} title={d.currentVersion?.lastError ?? undefined}>
                       Retry
                     </button>
@@ -62,6 +66,9 @@ export function DocumentList() {
                 </td>
                 <td>
                   <ProgressBar progress={d.progress} />
+                </td>
+                <td className="row-actions">
+                  <NewVersionButton documentId={d.id} onUploaded={() => void refresh()} variant="small" label="New version" />
                 </td>
               </tr>
             ))}

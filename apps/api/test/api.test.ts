@@ -4,6 +4,7 @@ import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import type { DocumentDetail } from "@lomi/core";
 import { resetDb, testPrisma } from "@lomi/db/testing";
+import { parsePdfText } from "@lomi/core/pdf";
 import { createApp } from "../src/app.js";
 
 const prisma = testPrisma();
@@ -62,6 +63,99 @@ describe("POST /documents", () => {
     const notPdf = await request(app).post("/documents").field("type", "invoice").attach("file", Buffer.from("hello"), "x.pdf");
     expect(notPdf.status).toBe(400);
     expect(notPdf.body.error.code).toBe("not_pdf");
+  });
+});
+
+describe("document type", () => {
+  const untyped = () => request(app).post("/documents").attach("file", fixture("invoice-001.pdf"), "invoice-001.pdf");
+  const setType = (id: string, type: string) => request(app).post(`/documents/${id}/type`).send({ type });
+
+  it("upload without a type is accepted; the type is left for detection", async () => {
+    const res = await untyped();
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ type: null, typeSource: null, needsType: false, status: "queued" });
+  });
+
+  it("a type chosen at upload is recorded as the user's", async () => {
+    expect((await upload()).body).toMatchObject({ type: "invoice", typeSource: "user" });
+  });
+
+  it("when detection couldn't decide, choosing a type retries extraction with it", async () => {
+    const doc = (await untyped()).body as DocumentDetail;
+    await prisma.documentVersion.update({
+      where: { id: doc.currentVersion!.id },
+      data: { status: "failed", attempts: 1, lastError: "Couldn't determine the document type: a purchase order" },
+    });
+    expect((await request(app).get(`/documents/${doc.id}`)).body.needsType).toBe(true);
+    enqueued.length = 0;
+
+    const res = await setType(doc.id, "invoice");
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ type: "invoice", typeSource: "user", needsType: false, status: "queued", currentVersion: { versionNumber: 1, attempts: 0 } });
+    expect(enqueued).toEqual([doc.currentVersion!.id]);
+  });
+
+  it("changing a wrong type re-extracts the same PDF as a new version, keeping the old one", async () => {
+    const doc = (await untyped()).body as DocumentDetail;
+    await prisma.document.update({ where: { id: doc.id }, data: { type: "lease", typeSource: "llm" } });
+    await fakeExtracted(doc.currentVersion!.id, [{ field: "tenant_name", value: "x", evidence: "x" }]);
+    enqueued.length = 0;
+
+    const res = await setType(doc.id, "invoice");
+    expect(res.status).toBe(202);
+    const body = res.body as DocumentDetail;
+    expect(body).toMatchObject({ type: "invoice", typeSource: "user", status: "queued", currentVersion: { versionNumber: 2 } });
+    expect(body.versions.map((v) => [v.versionNumber, v.status])).toEqual([[1, "extracted"], [2, "queued"]]);
+    expect(enqueued).toEqual([body.currentVersion!.id]);
+    const [v1, v2] = await prisma.documentVersion.findMany({ where: { documentId: doc.id }, orderBy: { versionNumber: "asc" } });
+    expect(Buffer.from(v2!.pdf).equals(Buffer.from(v1!.pdf))).toBe(true);
+    expect(await prisma.extractedValue.count({ where: { versionId: v1!.id } })).toBe(1);
+  });
+
+  it("rejects an unchanged or unknown type", async () => {
+    const doc = (await upload()).body as DocumentDetail;
+    expect((await setType(doc.id, "invoice")).body.error.code).toBe("type_unchanged");
+    expect((await setType(doc.id, "receipt")).status).toBe(400);
+    expect((await setType("nope", "invoice")).status).toBe(404);
+  });
+
+  it("match without a type compares against all documents", async () => {
+    const doc = (await upload()).body as DocumentDetail;
+    const text = await parsePdfText(new Uint8Array(fixture("invoice-001.pdf")));
+    await prisma.documentVersion.update({ where: { id: doc.currentVersion!.id }, data: { status: "extracted", parsedText: text } });
+    const res = await request(app).post("/documents/match").attach("file", fixture("invoice-001.v2.pdf"), "v2.pdf");
+    expect(res.body.matches.map((m: { id: string }) => m.id)).toEqual([doc.id]);
+  });
+});
+
+describe("POST /documents/match", () => {
+  async function extractedInvoiceV1() {
+    const doc = (await upload()).body as DocumentDetail;
+    const text = await parsePdfText(new Uint8Array(fixture("invoice-001.pdf")));
+    await prisma.documentVersion.update({ where: { id: doc.currentVersion!.id }, data: { status: "extracted", parsedText: text } });
+    return doc;
+  }
+  const match = (type: string, file: string) =>
+    request(app).post("/documents/match").field("type", type).attach("file", fixture(file), file);
+
+  it("suggests the existing document when a revised PDF is uploaded as new", async () => {
+    const doc = await extractedInvoiceV1();
+    const res = await match("invoice", "invoice-001.v2.pdf");
+    expect(res.status).toBe(200);
+    expect(res.body.matches).toHaveLength(1);
+    expect(res.body.matches[0]).toMatchObject({ id: doc.id, versionNumber: 1, identical: false });
+    expect(res.body.matches[0].similarity).toBeGreaterThan(0.6);
+  });
+
+  it("flags an identical re-upload", async () => {
+    await extractedInvoiceV1();
+    expect((await match("invoice", "invoice-001.pdf")).body.matches[0]).toMatchObject({ identical: true, similarity: 1 });
+  });
+
+  it("does not suggest documents of another type or unrelated content", async () => {
+    await extractedInvoiceV1();
+    expect((await match("lease", "invoice-001.v2.pdf")).body.matches).toEqual([]);
+    expect((await match("invoice", "lease-excerpt-001.pdf")).body.matches).toEqual([]);
   });
 });
 

@@ -25,8 +25,7 @@
     "@lomi/db": "workspace:*",
     "bullmq": "^6.7.10",
     "dotenv": "^17.0.0",
-    "ioredis": "^5.11.1",
-    "unpdf": "^2.2.2"
+    "ioredis": "^5.11.1"
   },
   "devDependencies": {
     "@lomi/config": "workspace:*",

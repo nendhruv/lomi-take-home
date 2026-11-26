@@ -33,6 +33,18 @@ enum ReviewAction {
   correct
 }
 
+/// Who decided a document's type: the uploader, or the LLM (shown as "AI-detected").
+enum TypeSource {
+  user
+  llm
+}
+
+/// A run either classifies the document type (only when the uploader gave none) or extracts values.
+enum RunKind {
+  classify
+  extract
+}
+
 enum RunOutcome {
   running
   succeeded
@@ -41,7 +53,9 @@ enum RunOutcome {
 
 model Document {
   id               String            @id @default(cuid())
-  type             String
+  /// null until known: either chosen by the uploader or detected by the worker before extraction.
+  type             String?
+  typeSource       TypeSource?
   title            String
   currentVersionId String?           @unique
   currentVersion   DocumentVersion?  @relation("CurrentVersion", fields: [currentVersionId], references: [id])
@@ -83,6 +97,7 @@ model ExtractionRun {
   versionId   String
   version     DocumentVersion  @relation(fields: [versionId], references: [id])
   attempt     Int
+  kind        RunKind          @default(extract)
   model       String
   prompt      String
   rawResponse Json?
@@ -93,7 +108,7 @@ model ExtractionRun {
   finishedAt  DateTime?
   values      ExtractedValue[]
 
-  @@unique([versionId, attempt])
+  @@unique([versionId, attempt, kind])
 }
 
 /// What the LLM extracted for one field of one version. Immutable once written;

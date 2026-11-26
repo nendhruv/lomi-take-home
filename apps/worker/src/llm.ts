@@ -1,9 +1,14 @@
 import Anthropic from "@anthropic-ai/sdk";
 import {
+  buildClassificationPrompt,
   buildExtractionPrompt,
+  classificationJsonSchema,
   extractionJsonSchema,
+  InvalidClassificationError,
   InvalidLlmOutputError,
+  parseClassification,
   parseLlmOutput,
+  type Classification,
   type DocumentType,
   type LlmExtractionOutput,
 } from "@lomi/core";
@@ -18,17 +23,29 @@ export interface ExtractorResult {
   output: LlmExtractionOutput;
 }
 
+export interface ClassifierResult {
+  model: string;
+  prompt: string;
+  raw: unknown;
+  usage: unknown;
+  output: Classification;
+}
+
 /** The LLM boundary. The worker depends on this interface; tests substitute a fake. */
 export interface Extractor {
   readonly model: string;
   promptFor(type: DocumentType, text: string): string;
   extract(type: DocumentType, text: string): Promise<ExtractorResult>;
+  /** Only called when the uploader didn't choose a type. */
+  classify(text: string): Promise<ClassifierResult>;
 }
 
 /** Errors worth retrying (rate limits, overload, network, timeouts, malformed output). */
 export class TransientExtractionError extends Error {}
 /** Errors retrying won't fix (bad key, bad request, refusal, unparseable PDF). */
 export class PermanentExtractionError extends Error {}
+/** Detection ran but couldn't decide; the reviewer chooses the type. Permanent until they do. */
+export class TypeUndeterminedError extends PermanentExtractionError {}
 
 /** Thrown with the raw response attached so the run log keeps it even on failure. */
 export class LlmResponseError extends Error {
@@ -41,9 +58,14 @@ export class LlmResponseError extends Error {
   }
 }
 
+const render = ({ system, user }: { system: string; user: string }) => `### system\n${system}\n\n### user\n${user}`;
+
 export function renderPrompt(type: DocumentType, text: string): string {
-  const { system, user } = buildExtractionPrompt(type, text);
-  return `### system\n${system}\n\n### user\n${user}`;
+  return render(buildExtractionPrompt(type, text));
+}
+
+export function renderClassificationPrompt(text: string): string {
+  return render(buildClassificationPrompt(text));
 }
 
 export class AnthropicExtractor implements Extractor {
@@ -63,20 +85,41 @@ export class AnthropicExtractor implements Extractor {
   }
 
   async extract(type: DocumentType, text: string): Promise<ExtractorResult> {
-    const { system, user } = buildExtractionPrompt(type, text);
+    const { response, json } = await this.structured(buildExtractionPrompt(type, text), extractionJsonSchema(type), 4096);
+    let output: LlmExtractionOutput;
+    try {
+      output = parseLlmOutput(json);
+    } catch (err) {
+      throw new LlmResponseError(err instanceof InvalidLlmOutputError ? err.message : String(err), response, true);
+    }
+    return { model: response.model, prompt: renderPrompt(type, text), raw: response, usage: response.usage, output };
+  }
+
+  async classify(text: string): Promise<ClassifierResult> {
+    const { response, json } = await this.structured(buildClassificationPrompt(text), classificationJsonSchema(), 1024);
+    let output: Classification;
+    try {
+      output = parseClassification(json);
+    } catch (err) {
+      throw new LlmResponseError(err instanceof InvalidClassificationError ? err.message : String(err), response, true);
+    }
+    return { model: response.model, prompt: renderClassificationPrompt(text), raw: response, usage: response.usage, output };
+  }
+
+  /** One structured-output call; maps API errors and unusable responses to our error types. */
+  private async structured(prompt: { system: string; user: string }, schema: Record<string, unknown>, maxTokens: number) {
     let response: Anthropic.Message;
     try {
       response = await this.client.messages.create({
         model: this.model,
-        max_tokens: 4096,
-        system,
-        messages: [{ role: "user", content: user }],
-        output_config: { format: { type: "json_schema", schema: extractionJsonSchema(type) } },
+        max_tokens: maxTokens,
+        system: prompt.system,
+        messages: [{ role: "user", content: prompt.user }],
+        output_config: { format: { type: "json_schema", schema } },
       });
     } catch (err) {
       throw classifyApiError(err);
     }
-
     if (response.stop_reason === "refusal") {
       throw new LlmResponseError("Model refused the request.", response, false);
     }
@@ -87,14 +130,11 @@ export class AnthropicExtractor implements Extractor {
     if (!textBlock || textBlock.type !== "text") {
       throw new LlmResponseError("Model returned no text output.", response, true);
     }
-    let output: LlmExtractionOutput;
     try {
-      output = parseLlmOutput(JSON.parse(textBlock.text));
-    } catch (err) {
-      const msg = err instanceof InvalidLlmOutputError ? err.message : "Model output was not valid JSON.";
-      throw new LlmResponseError(msg, response, true);
+      return { response, json: JSON.parse(textBlock.text) as unknown };
+    } catch {
+      throw new LlmResponseError("Model output was not valid JSON.", response, true);
     }
-    return { model: response.model, prompt: renderPrompt(type, text), raw: response, usage: response.usage, output };
   }
 }
 

@@ -74,6 +74,8 @@ export async function listDocuments(prisma: PrismaClient): Promise<DocumentSumma
   return docs.map((d) => ({
     id: d.id,
     type: d.type,
+    typeSource: d.typeSource,
+    needsType: d.type === null && d.currentVersion?.status === "failed",
     title: d.title,
     status: d.currentVersion?.status ?? null,
     currentVersion: d.currentVersion ? versionView(d.currentVersion) : null,
@@ -148,6 +150,8 @@ export async function getDocumentDetail(prisma: PrismaClient, documentId: string
   return {
     id: doc.id,
     type: doc.type,
+    typeSource: doc.typeSource,
+    needsType: doc.type === null && doc.currentVersion?.status === "failed",
     title: doc.title,
     status: doc.currentVersion?.status ?? null,
     currentVersion: doc.currentVersion ? versionView(doc.currentVersion) : null,
