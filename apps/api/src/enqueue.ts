@@ -11,7 +11,7 @@ export type Enqueue = (versionId: string) => Promise<void>;
  */
 export function createEnqueue(redisUrl: string, log: (m: string) => void = console.warn) {
   // No offline queue: commands fail immediately while disconnected instead of piling up.
-  const connection = new Redis(redisUrl, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
+  const connection = new Redis(redisUrl, { maxRetriesPerRequest: 1, enableOfflineQueue: false, family: 0 });
   connection.on("error", () => {}); // reconnects on its own; failures surface per enqueue
   const queue = new Queue<ExtractJobData>(EXTRACTION_QUEUE, { connection });
 

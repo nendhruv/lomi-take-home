@@ -11,7 +11,7 @@ import { sweep } from "./sweeper.js";
 const log = (msg: string) => console.log(`[worker] ${new Date().toISOString()} ${msg}`);
 
 const prisma = createPrismaClient(config.databaseUrl);
-const connection = new Redis(config.redisUrl, { maxRetriesPerRequest: null });
+const connection = new Redis(config.redisUrl, { maxRetriesPerRequest: null, family: 0 }); // family 0: resolve IPv6 too (Railway private network)
 const queue = createExtractionQueue(connection);
 const extractor = new AnthropicExtractor(config.anthropicApiKey, config.anthropicModel);
 if (!config.anthropicApiKey) log("WARNING: ANTHROPIC_API_KEY is not set; extractions will fail (visibly) until it is.");

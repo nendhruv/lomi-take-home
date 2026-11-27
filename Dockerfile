@@ -20,3 +20,6 @@ FROM deps AS build
 COPY . .
 RUN pnpm turbo run build
 ENV NODE_ENV=production
+# Default entrypoint for one-image platforms (Railway): APP_SERVICE=api|worker|web|all.
+# docker-compose overrides the command per service.
+CMD ["bash", "scripts/start.sh"]
