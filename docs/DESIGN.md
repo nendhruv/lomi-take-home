@@ -81,13 +81,14 @@ their outcome already lives in Postgres.
 
 | Failure | What happens |
 |---|---|
-| Worker killed mid-extraction | The lease expires within 20 s; the sweeper re-queues; the next attempt completes (about 25 s total in practice). |
+| Worker killed mid-extraction | The lease expires within 20 s; the sweeper re-queues and closes the dead attempt's run log as *interrupted*; the next attempt completes (about 25 s in practice). |
+| Redis killed mid-extraction | The in-flight job still commits to Postgres; the worker reconnects when Redis is back and the sweeper re-adds anything still `queued`. |
 | `FLUSHALL` + restart | Postgres is untouched. On boot the sweeper re-enqueues every `queued` row and recovers expired `extracting` ones. |
 | Redis down during upload | The upload still succeeds; the enqueue is deferred to the sweeper once Redis is back. |
 | Same job delivered twice, or two workers | Only one claim succeeds; the unique key and attempt guard make a second commit a no-op. |
 | LLM 429 / 5xx / timeout / malformed output | Transient: the version goes back to `queued` in Postgres first, then BullMQ retries with backoff. After 3 attempts → `failed`. |
 | Bad API key, refusal, unreadable PDF | Permanent: `failed` immediately with the reason; **Retry** resets the attempt budget. |
-| Postgres down | The api returns 500 and the worker's job fails and retries. An LLM result computed during the outage isn't committed; the lease expires and the version is extracted again later. |
+| Postgres killed mid-extraction | The api returns 500 while it's down. The in-flight LLM result can't be committed; once Postgres is back, the lease expires and the sweeper re-queues it, and attempt 2 completes (about 23 s after restart in practice), with no duplicate values. |
 
 ## Extraction and the hallucination defense
 

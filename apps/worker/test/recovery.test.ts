@@ -50,6 +50,7 @@ describe("sweeper (Postgres → Redis reconciliation)", () => {
       where: { id: version.id },
       data: { status: "extracting", attempts: 1, leaseExpiresAt: new Date(Date.now() - 1_000) },
     });
+    await prisma.extractionRun.create({ data: { versionId: version.id, attempt: 1, model: "m", prompt: "p" } }); // left "running"
     await redis.flushdb();
 
     const result = await sweep({ prisma, enqueue, queuedGraceMs: 0 });
@@ -58,6 +59,11 @@ describe("sweeper (Postgres → Redis reconciliation)", () => {
     const recovered = await prisma.documentVersion.findUniqueOrThrow({ where: { id: version.id } });
     expect(recovered.status).toBe("queued");
     expect(recovered.lastError).toMatch(/interrupted/);
+    // The dead attempt's run log is closed, not left "running" forever.
+    expect(await prisma.extractionRun.findFirstOrThrow({ where: { versionId: version.id, attempt: 1 } })).toMatchObject({
+      outcome: "failed",
+      error: expect.stringMatching(/Interrupted/),
+    });
 
     expect(await processVersion({ prisma, extractor: new FakeExtractor(), leaseMs: 30_000 }, version.id)).toBe("extracted");
   });

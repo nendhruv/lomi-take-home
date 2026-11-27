@@ -41,7 +41,14 @@ export async function sweep(deps: SweepDeps): Promise<SweepResult> {
         ? { status: "failed", leaseExpiresAt: null, lastError: `Extraction was interrupted ${v.attempts} times; giving up. Retry manually.` }
         : { status: "queued", leaseExpiresAt: null, lastError: "Previous attempt was interrupted (worker stopped); retrying." },
     });
-    if (updated.count === 1) (exhausted ? result.failed : result.recovered).push(v.id);
+    if (updated.count === 1) {
+      (exhausted ? result.failed : result.recovered).push(v.id);
+      // The dead attempt couldn't close its own run log (e.g. Postgres was down); close it here.
+      await prisma.extractionRun.updateMany({
+        where: { versionId: v.id, attempt: v.attempts, outcome: "running" },
+        data: { outcome: "failed", error: "Interrupted: the worker stopped before this attempt finished.", finishedAt: now },
+      });
+    }
   }
 
   const queued = await prisma.documentVersion.findMany({
