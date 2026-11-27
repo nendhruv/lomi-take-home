@@ -4,7 +4,7 @@ PDFs go in, an LLM extracts the expected fields with the exact passage each valu
 reviewer approves or corrects every value beside its source quote. When a revised PDF arrives, reviews
 whose evidence didn't change carry over; only what changed goes back to the reviewer.
 
-**Live demo:** https://app-production-1f74d454.up.railway.app (login details in the submission) · **Design notes:** [docs/DESIGN.md](docs/DESIGN.md) ·
+**Live demo:** https://app-production-1f74d454.up.railway.app · **Design notes:** [docs/DESIGN.md](docs/DESIGN.md) ·
 **Original brief:** [docs/ASSIGNMENT.md](docs/ASSIGNMENT.md)
 
 ## Run it
@@ -34,8 +34,9 @@ No API key? Everything still starts; the seeded documents show **Failed** with t
 The live demo runs on Railway from the same Dockerfile: managed Postgres and Redis on Railway's private
 network, plus one `app` container running api, worker and web as separate processes
 (`APP_SERVICE=all` in [scripts/start.sh](scripts/start.sh); `api`/`worker`/`web` run them one per
-container). Only the web app is public, behind a shared password (`BASIC_AUTH_USER`/`BASIC_AUTH_PASSWORD`,
-off when unset). In production I'd run the three as separate services (e.g. Cloud Run + Cloud SQL +
+container). Only the web app is public; Postgres, Redis and the api stay on the private network. An
+optional shared password can be switched on with `BASIC_AUTH_USER`/`BASIC_AUTH_PASSWORD` (off when unset,
+as on the demo). In production I'd run the three as separate services (e.g. Cloud Run + Cloud SQL +
 Memorystore) so the worker scales independently.
 
 ## What to click first
